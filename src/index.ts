@@ -114,8 +114,15 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 		this.events.emit('csrf-token-update', csrfToken);
 	}
 
-	public getConfig() {
-		return this.config;
+	/** Опции сливаются с текущими; заголовки из headers добавляются к текущим. */
+	public setConfig(config: Partial<TConfig>): void {
+		super.setConfig(config);
+		if (config.headers) {
+			this.headers = {
+				...this.headers,
+				...config.headers
+			};
+		}
 	}
 
 	public getToken() {
@@ -184,6 +191,7 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 	public static connect = this.instance.connect;
 	public static trace = this.instance.trace;
 	public static setConfig = this.instance.setConfig;
+	public static getConfig = this.instance.getConfig;
 	public static setHost = this.instance.setHost;
 	public static setUser = this.instance.setUser;
 	public static updateUser = this.instance.updateUser;
@@ -200,8 +208,13 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 	public static getToken = this.instance.getToken;
 	public static getUid = this.instance.getUid;
 	public static getUser = this.instance.getUser;
-	public static user = this.instance.user;
-	public static uid = this.instance.uid;
+	public static get user() {
+		return this.instance.user;
+	}
+
+	public static get uid(): number {
+		return this.instance.uid;
+	}
 
 	/**
 	 * @deprecated The method should not be used
@@ -210,6 +223,16 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 }
 
 (globalThis as any).apiSetInitData = API.setInitData;
+export {
+	Reviver,
+	createReviver
+} from "data-reviver";
+export type {
+	ReviverOptions,
+	ReviverRules,
+	ReviverLike,
+	ObjectRule
+} from "data-reviver";
 export type {
 	EventListener,
 	TResponseData

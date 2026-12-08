@@ -1,3 +1,5 @@
+import type { NativeReviver, ReviverLike, ReviverRules } from 'data-reviver';
+
 export type TCacheBody = {
 	data: any;
 	group?: string;
@@ -38,38 +40,22 @@ export type TRequestProgress = {
 	loaded: number;
 };
 
-export type TCoreRviverObject = {
-	and?: {
-		[index: string]: string[];
-	};
-	or?: {
-		[index: string]: string[];
-	}
-};
+export type TReviverFn = NativeReviver;
 
-export type TConfigDataReviver = {
-	[index: string]: (value: any) => any;
-};
-
-export type FieldRevivers = Record<string, (v: any) => any>;
-
-export type ReviverObject = Record<string, any>;
-
-export type ObjectReviverFn = (value: ReviverObject) => unknown;
-
-export type ObjectCondition = (value: ReviverObject) => boolean;
-
-export type ObjectReviverRule = {
-	conditions: ObjectCondition[];
-	fn: ObjectReviverFn;
-};
-
-
+/** Краткая запись правил data-reviver: поле по имени или объект по условию. */
+export type TConfigDataReviver = ReviverRules;
 
 export type TConfig = {
 	host: string;
-	reviver?: (this: any, key: string, value: any) => any;
+	/** Функция для JSON.parse или экземпляр Reviver из data-reviver. */
+	reviver?: TReviverFn | ReviverLike;
+	/** Применять правила объектов dataReviver на любой глубине. */
 	reviverDepth?: boolean;
+	/**
+	 * Переиспользовать собранный reviver, пока не меняются reviver, dataReviver и reviverDepth.
+	 * false — собирать заново при каждом разборе. По умолчанию true.
+	 */
+	reviverCache?: boolean;
 	tryRequest?: number;
 	tryRequestDelay?: number;
 	dataReviver?: TConfigDataReviver;

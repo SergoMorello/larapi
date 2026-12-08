@@ -16,6 +16,9 @@ import type {
 	TRequestHeaders
 } from "./types";
 
+/** tryHttpRequest отклоняется этим значением, когда попытки закончились. */
+const NO_RETRY = Symbol('no-retry');
+
 class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> extends Core {
 	private cacheIndex: string;
 	private currentCache?: TData;
@@ -29,7 +32,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 	private _promise: Promise<DATA>;
 	private xhr?: XMLHttpRequest;
 	private tryRequestCount = 0;
-	private tryRequestTimeout?: NodeJS.Timeout;
+	private tryRequestTimeout?: ReturnType<typeof setTimeout>;
 
 	constructor(method: TMethod, params: TParams<PATH, DATA>, context?: Core) {
 		super(context);
@@ -88,7 +91,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 			}
 		}
 
-		if ((['POST', 'PUT', 'CONNECT', 'PATH'] as TMethod[]).includes(this.method)) {
+		if ((['POST', 'PUT', 'PATCH', 'CONNECT'] as TMethod[]).includes(this.method)) {
 			this.requestParams.body = this.params.body ?? JSON.stringify(this.params.data);
 		}
 
@@ -138,7 +141,9 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 	}
 
 	private initQueue(): void {
-		this.queueName = this.params.queueThrottling ? md5(this.path) : this.cacheIndex;
+		// Одинаковые запросы склеиваются, только если совпадают метод, хост и путь (и данные, без queueThrottling).
+		const request = `${this.method} ${this.params.host} ${this.path}`;
+		this.queueName = md5(this.params.queueThrottling ? request : request + JSON.stringify(this.params.data));
 	}
 
 	private setEmit<EVENT extends keyof TListenerEvents, DATA extends TListenerEvents[EVENT]>(event: EVENT, data: DATA) {
@@ -181,7 +186,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 		this.setEmit('api-request-abort', data);
 	}
 
-	//Заголовки от 400 до 499
+	//Ответы с кодом не 2xx (4xx и 5xx)
 	public handleFail(data: any) {
 		if (typeof this.params.fail === 'function') {
 			this.params.fail(data);
@@ -190,11 +195,8 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 		this.setEmit('api-request-fail', data);
 	}
 
-	//Все остальные
+	//Сеть, таймаут, ошибка разбора ответа
 	public handleError(data: any) {
-		if (this.xhr?.status === 0 && this.xhr.readyState === 4) {
-			return;
-		}
 		if (typeof this.params.error === 'function') {
 			this.params.error(data);
 		}
@@ -275,7 +277,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 				}, this.params.tryRequestDelay ?? 1000);
 				++this.tryRequestCount;
 			}else{
-				reject();
+				reject(NO_RETRY);
 			}
 		})
 	}
@@ -408,46 +410,78 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 					});
 				};
 				
-				this.xhr.ontimeout = () => {
+				// Повтор, если остались попытки; иначе ошибка уходит в reject и колбэк error.
+				const retryOrFail = (error: { type: string; message: string; event?: unknown }) => {
 					this.tryHttpRequest()
-					.then(resolve)
-					.catch(reject);
+						.then(resolve)
+						.catch((e) => {
+							if (e !== NO_RETRY) {
+								// Повторный запрос сам вызвал свои колбэки.
+								reject(e);
+								return;
+							}
+							this.tryRequestCount = 0;
+							reject(error);
+							this.handleError(error);
+						});
+				};
+
+				this.xhr.ontimeout = () => {
+					retryOrFail({
+						type: 'timeout',
+						message: 'request timeout'
+					});
 				};
 				
-				this.xhr.onerror = async (event) => {
-					await this.tryHttpRequest()
-						.then(resolve)
-						.catch(reject);
-					reject({
+				this.xhr.onerror = (event) => {
+					retryOrFail({
 						type: 'error',
-						message: 'request error',
-						event
-					});
-					this.handleError({
 						message: 'request error',
 						event
 					});
 				};
 				
 				this.xhr.onreadystatechange = () => {
-					if (this.xhr?.readyState !== XMLHttpRequest.DONE) return;
-					
-					const result = (!this.requestParams.withoutResponse && this.isJsonString(this.xhr.responseText)) ? this.jsonParse(this.xhr.responseText) : {};
-					
-					if (this.xhr?.status >= 200 && this.xhr.status <= 299) {
-						if (this.params.cache) {
-							this.setCache(this.cacheIndex, result, (typeof this.params.cache === 'boolean' ? undefined : this.params.cache));
+					const xhr = this.xhr;
+					if (!xhr || xhr.readyState !== XMLHttpRequest.DONE) return;
+
+					try {
+						// status 0: сеть, таймаут или abort — их обрабатывают onerror, ontimeout и onabort.
+						if (xhr.status === 0) {
+							this.handleComplete({});
+							return;
 						}
-						resolve(result);
-						this.handleSuccess(result);
-					}else{
-						if (this.xhr.status >= 100 && this.xhr.status <= 500) {
+
+						let result: any;
+						try {
+							result = (!this.requestParams.withoutResponse && this.isJsonString(xhr.responseText)) ? this.jsonParse(xhr.responseText) : {};
+						}catch(e) {
+							const error = {
+								type: 'parse',
+								message: 'response parse error',
+								error: e
+							};
+							reject(error);
+							this.handleError(error);
+							this.handleComplete(error);
+							return;
+						}
+
+						if (xhr.status >= 200 && xhr.status <= 299) {
+							if (this.params.cache) {
+								this.setCache(this.cacheIndex, result, (typeof this.params.cache === 'boolean' ? undefined : this.params.cache));
+							}
+							resolve(result);
+							this.handleSuccess(result);
+						}else{
 							reject(result);
 							this.handleFail(result);
 						}
+						this.handleComplete(result);
+					} finally {
+						// Даже если колбэк бросил исключение, следующие такие же запросы не должны ждать этот.
+						this.queue.clear(this.queueName);
 					}
-					this.handleComplete(result);
-					this.queue.clear(this.queueName);
 				}
 				this.xhr.send(this.requestParams.body);
 			}catch(e) {
@@ -474,7 +508,16 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 
 	public request(force?: boolean): this {
 		
-		if (!force && !this.params.forceRequest && (this.currentCache || this.queue.push(this.queueName))) return this;
+		if (!force && !this.params.forceRequest) {
+			if (this.currentCache) return this;
+
+			// Такой же запрос уже выполняется: ждём его результат.
+			const pending = this.queue.push(this.queueName);
+			if (pending) {
+				this._promise = pending.promise as Promise<DATA>;
+				return this;
+			}
+		}
 		this._promise = new Promise(async (resolve, reject) => {
 			try {
 				let result;

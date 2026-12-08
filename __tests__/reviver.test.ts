@@ -1,9 +1,23 @@
 import API from "../src";
+import { FakeXHR } from "../test-utils/FakeXHR";
 
+const host = 'http://api';
+
+beforeEach(() => FakeXHR.install());
+afterAll(() => FakeXHR.uninstall());
+
+/** Data from setGlobalInitData is served from the cache: no request is sent. */
+const getGlobal = async (api: API, globalName: string) => {
+	const data = await api.get({ path: `/${globalName}`, globalName }).promise;
+
+	expect(FakeXHR.sent).toHaveLength(0);
+
+	return data;
+};
 
 test('reviver function', async () => {
 	const api = new API({
-		host: 'https://jsonplaceholder.typicode.com',
+		host,
 		reviver: (key, value) => {
 			if (key === 'completed') {
 				return true;
@@ -15,44 +29,30 @@ test('reviver function', async () => {
 		}
 	});
 
-	api.setGlobalInitData('reviver-test', {
+	api.setGlobalInitData('reviver-function', {
 		items: [
 			{ id: 1, title: 'Test', completed: false },
 			{ id: 2, title: 'Test2', completed: true }
 		]
 	});
-	
-	const data = await api.get({
-		path: '/todos/1',
-		cache: true,
-		globalName: 'reviver-test',
-		success: (data) => {
-			console.log(data)
-		},
-		fail: (error) => {
-			console.log(error)
-		}
-	}).promise
-	console.log(data)
-	expect(Array.isArray(data?.items)).toBe(true);
-	expect(data?.items[0].completed).toBe(true);
-	expect(data?.items[1].title).toBe('Revived Title');
+
+	const data = await getGlobal(api, 'reviver-function');
+
+	expect(data).toEqual({
+		items: [
+			{ id: 1, title: 'Test', completed: true },
+			{ id: 2, title: 'Revived Title', completed: true }
+		]
+	});
 });
 
-test('reviver data', async () => {
-	const toImage = (obj: any) => {
-			return {
-				...obj,
-				revived: true
-			};
-	}
-	const toImages = (obj: any) => {
-		if (Array.isArray(obj)) {
-			return obj.map((o) => toImage(o))
-		}
-	}
-	const api = new API({
-		host: 'https://jsonplaceholder.typicode.com',
+describe('reviver data', () => {
+	const toImage = (obj: any) => ({ ...obj, revived: true });
+	const toImages = (obj: any) => Array.isArray(obj) ? obj.map(toImage) : obj;
+	const image = (id: number) => ({ id, route: `/images/${id}.png`, ext: 'png' });
+
+	const create = () => new API({
+		host,
 		dataReviver: {
 			image: toImage,
 			images: toImages,
@@ -60,98 +60,49 @@ test('reviver data', async () => {
 		}
 	});
 
-	api.setGlobalInitData('reviver-test', {
-		items: [
-			{ id: 1, title: 'Test', completed: false },
-			{
-				id: 2,
-				title: 'Test2',
-				completed: true,
-				images: [
-					{
-						id: 1,
-						route: '/images/test.png',
-						ext: 'png'
-					},
-					{
-						id: 2,
-						route: '/images/test.png',
-						ext: 'png'
-					}
-				],
-				image: {
-					id: 1,
-					route: '/images/test.png',
-					ext: 'png'
-				}
-			}
-		]
+	test('field rules work at any depth', async () => {
+		const api = create();
+
+		api.setGlobalInitData('reviver-fields', {
+			items: [
+				{ id: 1, title: 'Test' },
+				{ id: 2, title: 'Test2', images: [image(1), image(2)], image: image(3) }
+			]
+		});
+
+		const data = await getGlobal(api, 'reviver-fields');
+
+		expect(data.items[0]).toEqual({ id: 1, title: 'Test' });
+		expect(data.items[1].image.revived).toBe(true);
+		expect(data.items[1].images.every((item: any) => item.revived)).toBe(true);
 	});
 
-	api.setGlobalInitData('reviver-test2', {
-		id: 1,
-		route: '/images/test.png',
-		ext: 'png'
-	} as any);
+	test('an object rule applies to the root object', async () => {
+		const api = create();
 
-	api.setGlobalInitData('reviver-test3', [
-		{
-			id: 2,
-			route: '/images/test2.png',
-			ext: 'png'
-		},
-		{
-			id: 3,
-			route: '/images/test3.jpg',
-			ext: 'jpg'
-		},
-		{
-			id: 4,
-			title: 'test'
-		}
-	] as any);
-	
-	const data1 = await api.get({
-		path: '/todos/1',
-		cache: true,
-		globalName: 'reviver-test',
-		success: (data) => {
-			console.log(data)
-		},
-		fail: (error) => {
-			console.log(error)
-		}
-	}).promise
-	
-	expect(Array.isArray(data1?.items)).toBe(true);
-	expect(data1?.items[1].image.revived).toBe(true);
+		api.setGlobalInitData('reviver-root', image(1));
 
-	const data2 = await api.get({
-		path: '/todos',
-		cache: true,
-		globalName: 'reviver-test2',
-		success: (data) => {
-			console.log(data)
-		},
-		fail: (error) => {
-			console.log(error)
-		}
-	}).promise
+		expect(await getGlobal(api, 'reviver-root')).toEqual({ ...image(1), revived: true });
+	});
 
-	expect(data2?.revived).toBe(true);
+	test('an object rule applies to the items of a root array', async () => {
+		const api = create();
 
-	const data3 = await api.get({
-		path: '/todos',
-		cache: true,
-		globalName: 'reviver-test3',
-		success: (data) => {
-			console.log(data)
-		},
-		fail: (error) => {
-			console.log(error)
-		}
-	}).promise
-	console.log(data3)
-	expect(data3.at(0)?.revived).toBe(true);
-	expect(data3.at(1)?.revived).toBe(true);
+		api.setGlobalInitData('reviver-array', [image(2), image(3), { id: 4, title: 'test' }]);
+
+		expect(await getGlobal(api, 'reviver-array')).toEqual([
+			{ ...image(2), revived: true },
+			{ ...image(3), revived: true },
+			{ id: 4, title: 'test' }
+		]);
+	});
+
+	test('globalDataWithoutDataPrepare returns the data as is', async () => {
+		const api = new API({ host, dataReviver: { 'id&route&ext': toImage }, globalDataWithoutDataPrepare: true });
+		const source = image(1);
+
+		api.setGlobalInitData('reviver-raw', source);
+
+		expect(await getGlobal(api, 'reviver-raw')).toBe(source);
+	});
 });

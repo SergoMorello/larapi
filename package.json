@@ -42,6 +42,11 @@
     "url": "https://github.com/SergoMorello/larapi/issues"
   },
   "homepage": "https://github.com/SergoMorello/larapi#readme",
+  "dependencies": {
+    "data-reviver": "^0.0.1",
+    "easy-event-emitter": "^1.2.2",
+    "md5": "^2.3.0"
+  },
   "devDependencies": {
     "@babel/preset-env": "^7.22.9",
     "@babel/preset-typescript": "^7.22.5",
@@ -53,9 +58,5 @@
     "ts-node": "^10.9.2",
     "tsup": "^8.5.1",
     "typescript": "^5.1.6"
-  },
-  "peerDependencies": {
-    "easy-event-emitter": "^1.2.2",
-    "md5": "^2.3.0"
   }
 }

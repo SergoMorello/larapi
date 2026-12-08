@@ -32,7 +32,8 @@ class Queue<D extends TResponseData = TResponseData> {
 		}
 	}
 
-	public push(request: string): boolean {
+	/** Ставит запрос в очередь. Если такой уже выполняется, подписывает на него и возвращает его. */
+	public push(request: string): Http | undefined {
 		const refInstance = this.get(request);
 		if (!refInstance) {
 			(this.queue[request] as any) = this.http;
@@ -43,7 +44,7 @@ class Queue<D extends TResponseData = TResponseData> {
 			refInstance?.addListener('api-request-complete', this.http.handleComplete);
 			refInstance?.addListener('api-request-abort', this.http.handleAbort);
 		}
-		return refInstance instanceof Http;
+		return refInstance;
 	}
 }
 

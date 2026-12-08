@@ -7,28 +7,23 @@ import type {
 	TCacheBody,
 	TData,
 	TGroupsData,
-	TCoreRviverObject,
-	TRequestHeaders,
-	FieldRevivers,
-	ObjectReviverRule,
-	ReviverObject,
-	ObjectCondition
+	TRequestHeaders
 } from './types';
-
-const MAX_REVIVER_DEPTH = 100;
+import { resolveReviver } from './resolveReviver';
 
 abstract class Core {
 	private cache: TCache;
 		initData: TGroupsData;
 	protected readonly events: EventEmitter;
-	protected config: TConfig;
+	/** Только для чтения: меняется целиком через setConfig. */
+	protected config: Readonly<TConfig>;
 	protected headers: TRequestHeaders = {};
 		
 	constructor(context?: Core) {
 		this.events = new EventEmitter();
-		this.config = {
+		this.config = Object.freeze({
 			host: 'http://127.0.0.1/',
-		};
+		});
 		this.cache = {};
 		this.initData = {};
 
@@ -51,11 +46,16 @@ abstract class Core {
 		}
 	}
 
-	protected setConfig(config: TConfig) {
-		this.config = config;
+	/**
+	 * Меняет конфиг: переданные опции сливаются с текущими.
+	 * Конфиг не меняется на месте, а заменяется новым замороженным объектом.
+	 */
+	public setConfig(config: Partial<TConfig>): void {
+		this.config = Object.freeze({ ...this.config, ...config });
 	}
 
-	protected getConfig() {
+	/** Текущий конфиг, только для чтения. Менять — через setConfig или сеттеры. */
+	public getConfig(): Readonly<TConfig> {
 		return this.config;
 	}
 
@@ -78,250 +78,16 @@ abstract class Core {
 		return true;
 	}
 
-	
-
-	private hasOwn(value: object, key: string): boolean {
-		return Object.prototype.hasOwnProperty.call(value, key);
-	}
-	private isPlainObject(value: unknown): value is ReviverObject {
-		if (value === null || typeof value !== 'object') {
-			return false;
-		}
-
-		const prototype = Object.getPrototypeOf(value);
-
-		return prototype === Object.prototype || prototype === null;
-	};
-
-	private parseConditionValue = (value: string): unknown => {
-		try {
-			return JSON.parse(value);
-		} catch {
-			return value;
-		}
-	};
-
-	private compileCondition = (expression: string): ObjectCondition => {
-		const match = expression.match(
-			/^([^\s=!<>]+)\s*(>=|<=|!=|=|>|<)\s*(.*)$/
-		);
-
-		if (!match) {
-			if (!expression || /[\s=!<>]/.test(expression)) {
-				throw new Error(
-					`Некорректное условие reviver: "${expression}"`
-				);
-			}
-
-			return value => this.hasOwn(value, expression);
-		}
-
-		const [, key, operator, rawValue] = match;
-		const expected = this.parseConditionValue(rawValue.trim());
-
-		if (operator === '=') {
-			return value =>
-				this.hasOwn(value, key) &&
-				value[key] === expected;
-		}
-
-		if (operator === '!=') {
-			return value =>
-				this.hasOwn(value, key) &&
-				value[key] !== expected;
-		}
-
-		if (typeof expected !== 'number' || !Number.isFinite(expected)) {
-			throw new Error(
-				`Для оператора "${operator}" требуется число: "${expression}"`
-			);
-		}
-
-		let compare: (actual: number) => boolean;
-
-		switch (operator) {
-			case '>':
-				compare = actual => actual > expected;
-				break;
-
-			case '>=':
-				compare = actual => actual >= expected;
-				break;
-
-			case '<':
-				compare = actual => actual < expected;
-				break;
-
-			case '<=':
-				compare = actual => actual <= expected;
-				break;
-
-			default:
-				throw new Error(`Неизвестный оператор: "${operator}"`);
-		}
-
-		return value => {
-			if (!this.hasOwn(value, key)) {
-				return false;
-			}
-
-			const actual = value[key];
-
-			return typeof actual === 'number' && compare(actual);
-		};
-	};
-
-	private compileRevivers() {
-		const fieldRevivers: FieldRevivers = {};
-		const objectRevivers: ObjectReviverRule[] = [];
-
-		const replace = this.config.dataReviver;
-
-		if (!replace) {
-			return { fieldRevivers, objectRevivers };
-		}
-
-		for (const [rawKey, fn] of Object.entries(replace)) {
-			if (typeof fn !== 'function') {
-				continue;
-			}
-
-			const key = rawKey.trim();
-
-			if (!key) {
-				throw new Error('Ключ reviver не может быть пустым');
-			}
-
-			if (/[&=!<>]/.test(key)) {
-				objectRevivers.push({
-					conditions: key.split('&').map(part =>
-						this.compileCondition(part.trim())
-					),
-					fn
-				});
-			} else {
-				fieldRevivers[key] = fn;
-			}
-		}
-
-		return { fieldRevivers, objectRevivers };
-	}
-
-	private applyObjectRevivers(
-		value: unknown,
-		objectRevivers: ObjectReviverRule[],
-		shallow = false
-	): unknown {
-		if (objectRevivers.length === 0) {
-			return value;
-		}
-
-		const visited = new WeakMap<object, unknown>();
-		let depthWarningShown = false;
-
-		const visit = (current: unknown, depth: number): unknown => {
-			if (current === null || typeof current !== 'object') {
-				return current;
-			}
-
-			if (visited.has(current)) {
-				return visited.get(current);
-			}
-
-			const isArray = Array.isArray(current);
-
-			if (!isArray && !this.isPlainObject(current)) {
-				return current;
-			}
-
-			if (depth > MAX_REVIVER_DEPTH) {
-				if (!depthWarningShown) {
-					depthWarningShown = true;
-
-					console.warn(
-						`[dataReviver] max depth exceeded: ` +
-						`${MAX_REVIVER_DEPTH}. Deeper values are ` +
-						`returned without processing.`
-					);
-				}
-
-				return current;
-			}
-
-			visited.set(current, current);
-
-			if (isArray) {
-				// В поверхностном режиме обходим только корневой массив.
-				if (!shallow || depth === 0) {
-					for (let i = 0; i < current.length; i++) {
-						current[i] = visit(current[i], depth + 1);
-					}
-				}
-
-				return current;
-			}
-
-			const object = current as ReviverObject;
-
-			if (!shallow) {
-				for (const key of Object.keys(object)) {
-					object[key] = visit(object[key], depth + 1);
-				}
-			}
-
-			let result: unknown = object;
-
-			for (const rule of objectRevivers) {
-				if (!this.isPlainObject(result)) {
-					break;
-				}
-
-				let match = true;
-
-				for (const condition of rule.conditions) {
-					if (!condition(result)) {
-						match = false;
-						break;
-					}
-				}
-
-				if (match) {
-					result = rule.fn(result);
-				}
-			}
-
-			visited.set(current, result);
-
-			return result;
-		};
-
-		return visit(value, 0);
-	}
-
-
 	public dataPrepare(data: unknown) {
-		const json = JSON.stringify(data);
-		return this.jsonParse(json);
+		return resolveReviver(this.config).prepare(data);
 	}
 
 	public jsonParse(str: string) {
-		if (typeof this.config.reviver === 'function') {
-			return JSON.parse(str, this.config.reviver);
-		}
-
-		const { fieldRevivers, objectRevivers } = this.compileRevivers();
-
-		const data = JSON.parse(str, (key, value) => {
-			const reviver = fieldRevivers[key];
-			return reviver ? reviver(value) : value;
-		});
-
-		return this.applyObjectRevivers(data, objectRevivers, !this.config.reviverDepth);
+		return resolveReviver(this.config).parse(str);
 	}
 
-
 	public setHost(host: string): void {
-		this.config.host = host;
+		this.setConfig({ host });
 	}
 
 	public setHeader(name: string, value: string) {
@@ -426,25 +192,30 @@ abstract class Core {
 		return obj;
 	};
 
+	private getByPath(obj: any, path: string): any {
+		return path.split('.').reduce((value, key) => (value === null || value === undefined) ? undefined : value[key], obj);
+	}
+
+	/**
+	 * Обновляет поля закешированных объектов группы значениями из data.
+	 * fieldKey — поле, по которому ищется объект (можно путь: 'user.id'); null — обновить все объекты группы.
+	 */
 	public updateCacheGroup(groups: string | string[], data: TData, fieldKey: string | null = 'id'): void {
 		const update = (cacheData: any) => {
-			const retData = cacheData;
-			
-			const fieldList = fieldKey!.split('.');
-			if (fieldList.length > 1) {
-				for(const key of fieldList) {
-					cacheData = cacheData[key];
+			if (!cacheData || typeof cacheData !== 'object') {
+				return cacheData;
+			}
+
+			if (fieldKey !== null && this.getByPath(cacheData, fieldKey) !== this.getByPath(data, fieldKey)) {
+				return cacheData;
+			}
+
+			for(const key in cacheData) {
+				if (key in data) {
+					cacheData[key] = data[key];
 				}
 			}
-			
-			if ((fieldKey && cacheData[fieldKey] === data[fieldKey]) || fieldKey === null) {
-				for(const key in cacheData) {
-					if (key in data) {
-						cacheData[key] = data[key];
-					}
-				}
-			}
-			return retData;
+			return cacheData;
 		};
 		
 		this.groupFromArray(groups, (group, params) => {
@@ -486,7 +257,7 @@ abstract class Core {
 		delete this.cache[key];
 	}
 
-	public setGlobalInitData(name: string, data: TGroupsData): void {
+	public setGlobalInitData(name: string, data: TData): void {
 		this.initData[name] = data;
 	}
 
