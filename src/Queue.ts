@@ -26,8 +26,9 @@ class Queue<D extends TResponseData = TResponseData> {
 		return this.has(request) ? this.queue[request] : undefined;
 	}
 
+	/** Releases the entry, if this request holds it: a forced request must not release another one's. */
 	public clear(request: string) {
-		if (this.has(request)) {
+		if (this.queue[request] === this.http) {
 			delete this.queue[request];
 		}
 	}
@@ -35,6 +36,8 @@ class Queue<D extends TResponseData = TResponseData> {
 	/** Ставит запрос в очередь. Если такой уже выполняется, подписывает на него и возвращает его. */
 	public push(request: string): Http | undefined {
 		const refInstance = this.get(request);
+		// The request itself is in flight: nothing to wait for.
+		if (refInstance === this.http) return undefined;
 		if (!refInstance) {
 			(this.queue[request] as any) = this.http;
 		}else{

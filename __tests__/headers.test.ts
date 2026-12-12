@@ -59,3 +59,40 @@ test('set header', () => {
 
 	expect(api.getHeaders().length).toBe(3)
 });
+describe('header names are case-insensitive', () => {
+	const { FakeXHR } = require('../test-utils/FakeXHR');
+	beforeEach(() => FakeXHR.install());
+	afterAll(() => FakeXHR.uninstall());
+
+	test('a configured header replaces the default in any spelling', () => {
+		const api = new API({ host: 'http://api', headers: { 'content-type': 'text/plain' } });
+		api.post({ path: '/case', data: {} });
+
+		expect(FakeXHR.last.headers).toEqual({ Accept: 'application/json', 'content-type': 'text/plain' });
+		expect(api.getHeader('Content-Type')).toBe('text/plain');
+		expect(api.hasHeader('CONTENT-TYPE')).toBe(true);
+
+		api.deleteHeader('Content-Type');
+		expect(api.hasHeader('content-type')).toBe(false);
+	});
+
+	test('setHeader and a request header replace other spellings', () => {
+		const api = new API({ host: 'http://api' });
+		api.setHeader('accept', 'text/html');
+		api.get({ path: '/case-2', headers: { ACCEPT: 'text/csv' } });
+
+		expect(FakeXHR.last.headers).toEqual({ 'Content-Type': 'application/json', ACCEPT: 'text/csv' });
+		expect(api.getHeaders()).toEqual([{ name: 'Content-Type', value: 'application/json' }, { name: 'accept', value: 'text/html' }]);
+	});
+
+	test('an Authorization header of the request wins over the token', () => {
+		const api = new API({ host: 'http://api' });
+		api.setToken('global');
+		api.get({ path: '/auth-own', headers: { authorization: 'Bearer own' } });
+		expect(FakeXHR.last.headers.authorization).toBe('Bearer own');
+		expect(FakeXHR.last.headers.Authorization).toBeUndefined();
+
+		api.get({ path: '/auth-token' });
+		expect(FakeXHR.last.headers.Authorization).toBe('Bearer global');
+	});
+});

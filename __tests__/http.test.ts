@@ -24,6 +24,17 @@ describe('request body', () => {
 		expect(FakeXHR.last.body).toBe('{"a":1}');
 	});
 
+	test('a FormData body is sent without Content-Type, so the browser adds the boundary', () => {
+		const api = new API({ host, headers: { 'content-type': 'text/plain' } });
+		const body = new FormData();
+		body.append('a', '1');
+		api.post({ path: '/form', body });
+
+		expect(FakeXHR.last.body).toBe(body);
+		expect(Object.keys(FakeXHR.last.headers).map(name => name.toLowerCase())).not.toContain('content-type');
+		expect(FakeXHR.last.headers.Accept).toBe('application/json');
+	});
+
 	test('get sends data in the query string, not the body', () => {
 		new API({ host }).get({ path: '/body-get', data: { a: 1 } });
 
@@ -53,8 +64,20 @@ describe('response status', () => {
 		await flush();
 
 		expect(state).toEqual({ status: 'rejected', value: { message: 'nope' } });
-		expect(fail).toHaveBeenCalledWith({ message: 'nope' });
+		expect(fail).toHaveBeenCalledWith({ message: 'nope' }, FakeXHR.last);
 		expect(complete).toHaveBeenCalledWith({ message: 'nope' });
+	});
+
+	test('the request object tells the HTTP status', async () => {
+		const request = new API({ host }).get({ path: '/status-check' });
+		const state = track(request.promise);
+		expect(request.status).toBe(0);
+
+		FakeXHR.last.respond(404, { message: 'Not Found' });
+		await flush();
+
+		expect(state.status).toBe('rejected');
+		expect(request.status).toBe(404);
 	});
 
 	test('a non-JSON error page rejects with an empty object', async () => {
@@ -156,13 +179,16 @@ describe('request queue', () => {
 		const api = new API({ host });
 		const fail = jest.fn();
 		api.get({ path: '/dedupe-fail' }).promise.catch(() => {});
-		const second = track(api.get({ path: '/dedupe-fail', fail }).promise);
+		const request = api.get({ path: '/dedupe-fail', fail });
+		const second = track(request.promise);
 
 		FakeXHR.last.respond(500, { message: 'x' });
 		await flush();
 
 		expect(second).toEqual({ status: 'rejected', value: { message: 'x' } });
-		expect(fail).toHaveBeenCalledWith({ message: 'x' });
+		// The xhr and status are those of the request that was actually sent.
+		expect(fail).toHaveBeenCalledWith({ message: 'x' }, FakeXHR.last);
+		expect(request.status).toBe(500);
 	});
 
 	test('different methods on the same path are both sent', () => {
@@ -329,3 +355,195 @@ describe('static API', () => {
 		expect(API.uid).toBe(7);
 	});
 });
+
+describe('requests that are never merged', () => {
+	test('two uploads of different files to one path both go out', async () => {
+		const api = new API({ host });
+		const a = track(api.post({ path: '/files', file: new Blob([new Uint8Array(3)]), fileType: 'binary' }).promise);
+		const b = track(api.post({ path: '/files', file: new Blob([new Uint8Array(5)]), fileType: 'binary' }).promise);
+		for (let i = 0; i < 5; i++) await flush();
+
+		expect(FakeXHR.sent).toHaveLength(2);
+		FakeXHR.sent[0].respond(201, { id: 'a' });
+		FakeXHR.sent[1].respond(201, { id: 'b' });
+		await flush();
+		expect([a.value, b.value]).toEqual([{ id: 'a' }, { id: 'b' }]);
+	});
+
+	test('two raw bodies to one path both go out', () => {
+		const api = new API({ host });
+		api.post({ path: '/bodies', body: 'one' });
+		api.post({ path: '/bodies', body: 'two' });
+
+		expect(FakeXHR.sent.map(xhr => xhr.body)).toEqual(['one', 'two']);
+	});
+
+	test('a forced request does not release the entry of an identical one in flight', async () => {
+		const api = new API({ host });
+		api.get({ path: '/held' });
+		api.get({ path: '/held', forceRequest: true });
+		FakeXHR.sent[1].respond(200, {});
+		await flush();
+		api.get({ path: '/held' });
+
+		expect(FakeXHR.sent).toHaveLength(2);
+	});
+});
+
+describe('abort', () => {
+	test('abort while a retry waits for its delay stops it', async () => {
+		const abort = jest.fn();
+		const error = jest.fn();
+		const request = new API({ host, tryRequest: 2, tryRequestDelay: 20 }).get({ path: '/retry-abort', abort, error });
+		const state = track(request.promise);
+
+		FakeXHR.last.networkError();
+		request.abort();
+		await new Promise(resolve => setTimeout(resolve, 40));
+
+		expect(state.value).toMatchObject({ type: 'abort' });
+		expect(abort).toHaveBeenCalledTimes(1);
+		expect(error).not.toHaveBeenCalled();
+		expect(FakeXHR.last.method).toBe('GET');
+		expect(FakeXHR.last.readyState).toBe(4);
+	});
+});
+
+describe('triggerByCacheGroup', () => {
+	afterEach(() => jest.restoreAllMocks());
+	const cached = async (api: API, path: string, success: jest.Mock) => {
+		const request = api.get({ path, cache: 'group', success });
+		await flush();
+		return request;
+	};
+
+	test('sends a cached request again; the latest one with the same path and data gets the data', async () => {
+		const opens = jest.spyOn(FakeXHR.prototype, 'open');
+		const api = new API({ host });
+		const first = jest.fn();
+		api.get({ path: '/group', cache: 'group', success: first });
+		FakeXHR.last.respond(200, [{ id: 1 }]);
+		await flush();
+		// The component mounts again: the same request, served from the cache, replaces the first one.
+		const second = jest.fn();
+		await cached(api, '/group', second);
+		expect(second).toHaveBeenCalledWith([{ id: 1 }], expect.anything());
+
+		api.triggerByCacheGroup('group');
+		expect(opens).toHaveBeenCalledTimes(2);
+		FakeXHR.sent.find(xhr => xhr.readyState === 1)!.respond(200, [{ id: 2 }]);
+		await flush();
+
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(second).toHaveBeenLastCalledWith([{ id: 2 }], expect.anything());
+		opens.mockRestore();
+	});
+
+	test('repeated requests do not pile up: one request per path and data is sent', async () => {
+		const opens = jest.spyOn(FakeXHR.prototype, 'open');
+		const api = new API({ host });
+		api.get({ path: '/many', cache: 'group' });
+		FakeXHR.last.respond(200, []);
+		await flush();
+		for (let i = 0; i < 50; i++) await cached(api, '/many', jest.fn());
+		api.get({ path: '/other', cache: 'group' });
+		FakeXHR.last.respond(200, []);
+		await flush();
+		const before = opens.mock.calls.length;
+
+		api.triggerByCacheGroup('group');
+
+		expect(opens.mock.calls.length - before).toBe(2);
+		opens.mockRestore();
+	});
+
+	test('a request still in flight is not sent twice', async () => {
+		const opens = jest.spyOn(FakeXHR.prototype, 'open');
+		const api = new API({ host });
+		const success = jest.fn();
+		api.get({ path: '/in-flight', cache: 'group', success });
+
+		api.triggerByCacheGroup('group');
+		expect(opens).toHaveBeenCalledTimes(1);
+		FakeXHR.last.respond(200, [{ id: 1 }]);
+		await flush();
+
+		expect(success).toHaveBeenCalledTimes(1);
+		opens.mockRestore();
+	});
+
+	test('release stops a request from being sent again', async () => {
+		const opens = jest.spyOn(FakeXHR.prototype, 'open');
+		const api = new API({ host });
+		const request = api.get({ path: '/released', cache: 'group' });
+		FakeXHR.last.respond(200, []);
+		await flush();
+
+		request.release();
+		api.triggerByCacheGroup('group');
+
+		expect(opens).toHaveBeenCalledTimes(1);
+		opens.mockRestore();
+	});
+
+	test('release of a replaced request keeps the newer one', async () => {
+		const opens = jest.spyOn(FakeXHR.prototype, 'open');
+		const api = new API({ host });
+		const old = api.get({ path: '/kept', cache: 'group' });
+		FakeXHR.last.respond(200, []);
+		await flush();
+		await cached(api, '/kept', jest.fn());
+
+		old.release();
+		api.triggerByCacheGroup('group');
+
+		expect(opens).toHaveBeenCalledTimes(2);
+		opens.mockRestore();
+	});
+});
+
+describe('synchronous requests', () => {
+	test('get no timeout, which the browser would refuse', () => {
+		new API({ host, timeout: 1000 }).get({ path: '/sync', requestAsync: false });
+		expect(FakeXHR.last.timeout).toBe(0);
+
+		new API({ host, timeout: 1000 }).get({ path: '/async' });
+		expect(FakeXHR.last.timeout).toBe(1000);
+	});
+});
+
+describe('stream', () => {
+	afterEach(() => {
+		delete (globalThis as any).fetch;
+	});
+
+	test('a network error rejects with an error object and calls error', async () => {
+		(globalThis as any).fetch = () => Promise.reject(new TypeError('Failed to fetch'));
+		const fail = jest.fn();
+		const error = jest.fn();
+
+		const result = await new API({ host }).post({ path: '/stream-error', stream: true, fail, error }).promise.catch(e => e);
+
+		expect(result).toMatchObject({ type: 'error', message: 'request error' });
+		expect(error).toHaveBeenCalledTimes(1);
+		expect(fail).not.toHaveBeenCalled();
+	});
+
+	test('abort cancels the fetch; status tells the response status', async () => {
+		let signal: AbortSignal | undefined;
+		(globalThis as any).fetch = (_url: string, init: RequestInit) => new Promise((resolve, reject) => {
+			signal = init.signal ?? undefined;
+			signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+		});
+		const request = new API({ host }).post({ path: '/stream-abort', stream: true });
+		request.abort();
+		expect(signal?.aborted).toBe(true);
+		await expect(request.promise).rejects.toMatchObject({ type: 'abort' });
+
+		(globalThis as any).fetch = async () => ({ status: 201 });
+		const ok = new API({ host }).post({ path: '/stream-ok', stream: true });
+		await ok.promise;
+		expect(ok.status).toBe(201);
+	});
+});
+

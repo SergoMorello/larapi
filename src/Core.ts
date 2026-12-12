@@ -11,8 +11,18 @@ import type {
 } from './types';
 import { resolveReviver } from './resolveReviver';
 
+/** A cached request that triggerByCacheGroup sends again. */
+export interface TTriggerable {
+	refresh(): void;
+}
+
 abstract class Core {
 	private cache: TCache;
+	/**
+	 * Requests of each cache group, by cache index: only the latest request with a given path and data is kept,
+	 * so the registry grows with the number of distinct requests, like the cache, not with every call.
+	 */
+	private triggers: Record<string, Record<string, TTriggerable>>;
 		initData: TGroupsData;
 	protected readonly events: EventEmitter;
 	/** Только для чтения: меняется целиком через setConfig. */
@@ -25,6 +35,7 @@ abstract class Core {
 			host: 'http://127.0.0.1/',
 		});
 		this.cache = {};
+		this.triggers = {};
 		this.initData = {};
 
 		this.setConfig = this.setConfig.bind(this);
@@ -40,6 +51,7 @@ abstract class Core {
 				config: context?.config,
 				events: context?.events,
 				cache: context?.cache,
+				triggers: context?.triggers,
 				initData: context?.initData,
 				headers: context.headers
 			});
@@ -90,7 +102,33 @@ abstract class Core {
 		this.setConfig({ host });
 	}
 
+	/**
+	 * Header names are case-insensitive: `extra` replaces a header of `base` in any spelling.
+	 * Returns a new object.
+	 */
+	public static mergeHeaders(base: TRequestHeaders, extra?: TRequestHeaders): TRequestHeaders {
+		const headers = { ...base };
+		for (const name in extra) {
+			Core.removeHeader(headers, name);
+			headers[name] = extra[name];
+		}
+		return headers;
+	}
+
+	private static removeHeader(headers: TRequestHeaders, name: string): void {
+		const lower = name.toLowerCase();
+		for (const key of Object.keys(headers)) {
+			if (key.toLowerCase() === lower) delete headers[key];
+		}
+	}
+
+	private findHeader(name: string): string | undefined {
+		const lower = name.toLowerCase();
+		return Object.keys(this.headers).find(key => key.toLowerCase() === lower);
+	}
+
 	public setHeader(name: string, value: string) {
+		Core.removeHeader(this.headers, name);
 		this.headers[name] = value;
 		this.events.emit('header-update', {
 			name,
@@ -98,20 +136,21 @@ abstract class Core {
 		});
 	}
 
-	public getHeader(name: string) {
-		return this.headers[name];
+	public getHeader(name: string): string | undefined {
+		const key = this.findHeader(name);
+		return key === undefined ? undefined : this.headers[key];
 	}
 
 	public getHeaders() {
 		return Object.entries(this.headers).map(([name, value]) => ({name, value}));
 	}
 
-	public hasHeader(name: string) {
-		return this.headers[name] ? true : false;
+	public hasHeader(name: string): boolean {
+		return this.findHeader(name) !== undefined;
 	}
 
 	public deleteHeader(name: string) {
-		delete this.headers[name];
+		Core.removeHeader(this.headers, name);
 	}
 
 	protected setCache(key: string, data: TData, group?: string): void {
@@ -141,7 +180,22 @@ abstract class Core {
 	}
 
 	public triggerByCacheGroup(groups: string | string[]): void {
-		this.groupFromArray(groups, (group) => this.events.emit('trigger-request-by-cache-' + group, undefined));
+		this.groupFromArray(groups, (group) => {
+			Object.values(this.triggers[group] ?? {}).forEach(request => request.refresh());
+		});
+	}
+
+	/** Registers the request to be sent again by triggerByCacheGroup, replacing an older one with the same index. */
+	protected setTrigger(group: string, index: string, request: TTriggerable): void {
+		(this.triggers[group] ??= {})[index] = request;
+	}
+
+	/** Removes the request from triggerByCacheGroup, if it is still the registered one. */
+	protected deleteTrigger(group: string, index: string, request: TTriggerable): void {
+		const triggers = this.triggers[group];
+		if (triggers?.[index] !== request) return;
+		delete triggers[index];
+		if (!Object.keys(triggers).length) delete this.triggers[group];
 	}
 
 	public clearCacheGroup(groups: string | string[], data?: TData, fieldKey: string | null = 'id'): void {

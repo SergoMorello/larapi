@@ -120,7 +120,7 @@ How `data` is sent:
 | --- | --- |
 | `path` | Request path, appended to `host` |
 | `data` | Request data, see above |
-| `body` | A raw body sent as is instead of `data` (`POST`, `PUT`, `PATCH`, `CONNECT`) |
+| `body` | A raw body sent as is instead of `data` (`POST`, `PUT`, `PATCH`, `CONNECT`). With `FormData`, `Content-Type` is left to the browser |
 | `headers` | Extra headers for this request |
 | `cache` | `true`, or a group name: see [Cache](#cache) |
 | `cacheUpdate`, `cacheClear` | Update or clear cache groups after success: see [Cache](#cache) |
@@ -129,7 +129,7 @@ How `data` is sent:
 | `queueThrottling` | Treat requests with the same method, host and path as identical regardless of `data` |
 | `file`, `fileSizeChunk`, `fileType`, `fileIdByServer` | Chunked upload: see [File upload](#file-upload) |
 | `stream` | Use `fetch` and resolve with the `Response`: see [Streaming](#streaming) |
-| `requestAsync` | `false` sends a synchronous XHR. Default `true` |
+| `requestAsync` | `false` sends a synchronous XHR, without `timeout`: browsers do not allow one. Default `true` |
 | `success`, `fail`, `error`, `abort`, `complete`, `progress` | Callbacks: see below |
 
 ### The request object
@@ -138,6 +138,7 @@ How `data` is sent:
 const request = api.get({ path: '/todos' });
 
 request.promise;          // resolves with the response
+request.status;           // HTTP status of the response, 0 before it arrives
 request.url;              // full URL, with the query string
 request.host;
 request.abort();
@@ -151,7 +152,7 @@ request.clearCache(data, fieldKey);
 | Callback | When | Receives |
 | --- | --- | --- |
 | `success` | Status 2xx | Parsed response and the `XMLHttpRequest` |
-| `fail` | Any other status: 4xx and 5xx | Parsed response body, or `{}` if it isn't JSON |
+| `fail` | Any other status: 4xx and 5xx | Parsed response body, or `{}` if it isn't JSON, and the `XMLHttpRequest` |
 | `error` | Network error, timeout after all retries, or an exception thrown by the reviver | `{ type, message, ... }`, see below |
 | `abort` | `request.abort()` | `{ message: 'request abort' }` |
 | `complete` | After `success` or `fail`, with the same data. Also with `{}` when the connection fails or is aborted, and with the error when the reviver throws | Data |
@@ -190,6 +191,7 @@ While a request is in flight, an identical one (same method, host, path and `dat
 
 - `queueThrottling: true` ignores `data`, so only one request per method, host and path is in flight.
 - `forceRequest: true` always sends.
+- Requests with `file`, `body` or `stream` are never merged: their content is not part of the comparison.
 
 ## Cache
 
@@ -229,6 +231,8 @@ api.triggerByCacheGroup('users');
 
 Each method also takes an array of groups. Updating and clearing work on cached arrays and single objects. For a response wrapped in `{ data: [...] }`, the wrapper object is matched, not the items inside it.
 
+`triggerByCacheGroup` keeps one request per path and data: the latest. When a component mounts again and repeats a request, the new request replaces the old one, so the callbacks of an unmounted component are not called and requests do not pile up. A request still waiting for its answer is not sent again. Call `request.release()` to stop a request from being sent again before that, e.g. on unmount.
+
 ### Updating the cache after a request
 
 `cacheUpdate` and `cacheClear` apply the request's `data` to cache groups after a successful response:
@@ -255,6 +259,7 @@ const request = api.get({ path: '/users', cache: 'users' });
 request.updateCache({ id: 2, name: 'Bob' }); // updateCacheGroup on this request's group
 request.clearCache({ id: 2 });               // clearCacheGroup on this request's group
 request.clearCache();                        // drop this response and its group
+request.release();                           // triggerByCacheGroup no longer sends it
 ```
 
 ## Init data
@@ -296,7 +301,7 @@ The tokens are added to each request when it is created.
 
 ## Headers
 
-`Accept: application/json` and `Content-Type: application/json` are sent by default.
+`Accept: application/json` and `Content-Type: application/json` are sent by default. Header names are case-insensitive: `content-type` in `headers` replaces the default `Content-Type`, and `getHeader`, `hasHeader` and `deleteHeader` find a header in any spelling. A header passed to a request replaces the client's one; an `Authorization` or `X-CSRF-TOKEN` header of the request wins over `setToken` and `setCSRFToken`.
 
 ```js
 const api = new API({ host, headers: { 'X-App': 'web' } });
@@ -336,14 +341,12 @@ listener.remove();
 
 ## File upload
 
-Pass an `ArrayBuffer` in `file` to upload it in chunks. The promise resolves with the response to the last chunk, `success` is called once at the end, and `progress` reports the progress of the whole file.
+Pass a `File`, a `Blob` or an `ArrayBuffer` in `file` to upload it in chunks. The promise resolves with the response to the last chunk, `success` is called once at the end, and `progress` reports the progress of the whole file. A `File` or `Blob` is read one chunk at a time, so a large file is never held in memory whole; prefer it to an `ArrayBuffer`. An empty file is sent as one empty chunk.
 
 ```js
-const buffer = await file.arrayBuffer();
-
 api.post({
 	path: '/upload',
-	file: buffer,
+	file: input.files[0],
 	fileSizeChunk: 5,          // MB per chunk; without it, one request
 	data: { title: 'Photo' },  // sent with the last chunk
 	progress: ({ percent }) => console.log(percent)
@@ -359,11 +362,13 @@ api.post({
 
 `fileType: 'binary'` sends the raw chunk as `application/octet-stream` with the headers `Content-Range`, `X-Chunk-Index`, `X-Chunk-Total` and `X-File-ID`.
 
+`abort()` stops the chunk in flight and sends no more. A failed chunk calls `fail` or `error` and rejects the promise; `request.status` tells the HTTP status of the last chunk.
+
 By default the client generates the file id. With `fileIdByServer: true`, the first chunk is sent without an id and the server returns it as `file_id` in the response. A string value renames the field (multipart) or the header (binary).
 
 ## Streaming
 
-`stream: true` sends the request with `fetch` and resolves with the `Response`, so you can read the body as it arrives. The reviver and the cache are not used, and HTTP errors are not detected: check `response.ok`.
+`stream: true` sends the request with `fetch` and resolves with the `Response`, so you can read the body as it arrives. The reviver and the cache are not used, and HTTP errors are not detected: check `response.ok` or `request.status`. A network error rejects with `{ type: 'error', message: 'request error', error }` and calls `error`; `abort()` cancels the fetch.
 
 ```js
 const response = await api.post({ path: '/chat', data, stream: true }).promise;

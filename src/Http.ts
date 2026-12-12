@@ -33,6 +33,14 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 	private xhr?: XMLHttpRequest;
 	private tryRequestCount = 0;
 	private tryRequestTimeout?: ReturnType<typeof setTimeout>;
+	private aborted = false;
+	/** Cancels a retry that waits for its delay. */
+	private cancelRetry?: () => void;
+	/** Aborts a stream request. */
+	private abortStream?: () => void;
+	private streamStatus?: number;
+	/** The identical request in flight this one waits for: it holds the response's xhr. */
+	private source?: Http<any, any, any>;
 
 	constructor(method: TMethod, params: TParams<PATH, DATA>, context?: Core) {
 		super(context);
@@ -43,10 +51,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 		this.queueName = '';
 		this.method = method;
 
-		this.headers = {
-			...this.headers,
-			...params.headers
-		};
+		this.headers = Core.mergeHeaders(this.headers, params.headers);
 		this.params = {
 			...this.config,
 			headers: this.headers,
@@ -114,7 +119,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 		
 		if (this.params.cache) {
 			if (typeof this.params.cache === 'string') {
-				this.events.addListener('trigger-request-by-cache-' + this.params.cache, this.request);
+				this.setTrigger(this.params.cache, this.cacheIndex, this);
 			}
 			this._promise = new Promise(async (resolve) => {
 				if (this.currentCache = this.getCache(this.cacheIndex)) {
@@ -126,6 +131,22 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 		}else{
 			this.deleteCache(this.cacheIndex);
 		}
+	}
+
+	/** For triggerByCacheGroup: sends the request again past its cache. */
+	public refresh(): void {
+		// Still waiting for its answer: that answer is fresh already.
+		if (this.queue.get(this.queueName) === this) return;
+		this.currentCache = undefined;
+		this.request();
+	}
+
+	/**
+	 * Stops triggerByCacheGroup from sending this request again, e.g. when the component that made it unmounts.
+	 * A later request with the same path and data replaces this one anyway.
+	 */
+	public release(): void {
+		if (typeof this.params.cache === 'string') this.deleteTrigger(this.params.cache, this.cacheIndex, this);
 	}
 
 	public get host() {
@@ -156,8 +177,9 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 
 	//Заголовки от 200 до 299
 	public handleSuccess(data: any) {
-		if (typeof this.params.success === 'function' && this.xhr)
-			this.params.success(data, this.xhr);
+		const xhr = this.responseXhr;
+		if (typeof this.params.success === 'function' && xhr)
+			this.params.success(data, xhr);
 		if (this.params.cacheUpdate && this.params.data) {
 			this.groupFromArray<TCacheControll>(this.params.cacheUpdate, (cacheUpdate, params) => {
 				this.updateCacheGroup(
@@ -189,7 +211,7 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 	//Ответы с кодом не 2xx (4xx и 5xx)
 	public handleFail(data: any) {
 		if (typeof this.params.fail === 'function') {
-			this.params.fail(data);
+			this.params.fail(data, this.responseXhr);
 		}
 		
 		this.setEmit('api-request-fail', data);
@@ -266,7 +288,19 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 				if (this.tryRequestTimeout) {
 					clearTimeout(this.tryRequestTimeout);
 				}
+				this.cancelRetry = () => {
+					clearTimeout(this.tryRequestTimeout);
+					this.cancelRetry = undefined;
+					reject({
+						type: 'abort',
+						message: 'request abort'
+					});
+					this.handleAbort({
+						message: 'request abort'
+					});
+				};
 				this.tryRequestTimeout = setTimeout(() => {
+					this.cancelRetry = undefined;
 					this.xhr?.abort();
 					this.httpRequest()
 					.then((value) => {
@@ -282,41 +316,74 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 		})
 	}
 
+	/**
+	 * Headers to send. With a FormData body the browser sets Content-Type itself, with the multipart boundary,
+	 * so the configured one (any spelling of it) is left out.
+	 */
+	private sendHeaders(): TRequestHeaders {
+		if (typeof FormData === 'undefined' || !(this.requestParams.body instanceof FormData)) return this.headers;
+		const headers: TRequestHeaders = {};
+		for (const header in this.headers) {
+			if (header.toLowerCase() !== 'content-type') headers[header] = this.headers[header];
+		}
+		return headers;
+	}
+
 	private fileRequest() {
 		return new Promise(async (resolve, reject) => {
-			if (!this.params.file) return;
+			const file = this.params.file;
+			if (!file) return;
 
-			const data = this.params.file;
-			const chunkSize = this.params.fileSizeChunk ? this.params.fileSizeChunk * 1024 * 1024 : this.params.file.byteLength;
-			const totalChunks = Math.ceil(this.params.file.byteLength / chunkSize);
+			// A Blob (or File) is read one chunk at a time, so a large file is never held in memory whole.
+			const isBlob = typeof (file as Blob).arrayBuffer === 'function';
+			const size = isBlob ? (file as Blob).size : (file as ArrayBuffer).byteLength;
+			const chunkSize = this.params.fileSizeChunk ? this.params.fileSizeChunk * 1024 * 1024 : size;
+			// An empty file is still sent, as one empty chunk.
+			const totalChunks = Math.max(1, Math.ceil(size / (chunkSize || 1)));
 			let fileId: string | undefined = this.params.fileIdByServer ? undefined : `file-${new Date().getTime()}`;
+
+			const aborted = () => {
+				if (!this.aborted) return false;
+				reject({
+					type: 'abort',
+					message: 'request abort'
+				});
+				this.handleAbort({
+					message: 'request abort'
+				});
+				return true;
+			};
 			
 			for (let i = 0; i < totalChunks; i++) {
 				try {
+					if (aborted()) return;
+
 					const start = i * chunkSize;
-					const end = Math.min(start + chunkSize, data.byteLength);
-					const chunk = data.slice(start, end);
+					const end = Math.min(start + chunkSize, size);
+					const chunk = file.slice(start, end);
 					
-					const headers: TRequestHeaders = {
-						...this.headers
-					};
+					let headers: TRequestHeaders = this.headers;
 
 					let body = undefined;
 					
 					if (this.params.fileType === 'binary') {
-						const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+						const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(isBlob ? await (chunk as Blob).arrayBuffer() : chunk as ArrayBuffer);
+						// Reading the chunk is asynchronous: the request may have been aborted meanwhile.
+						if (aborted()) return;
 
-						headers['Content-Type'] = 'application/octet-stream';
-						headers['Content-Range'] = `bytes ${start}-${end - 1}/${this.params.file.byteLength}`;
-						headers['X-Chunk-Index'] = String(i);
-						headers['X-Chunk-Total'] = String(totalChunks);
-						if (fileId && (!this.params.fileIdByServer || (this.params.fileIdByServer && i > 0))) {
-							headers[typeof this.params.fileIdByServer === 'string' ? this.params.fileIdByServer : 'X-File-ID'] = fileId;
-						}
+						headers = Core.mergeHeaders(headers, {
+							'Content-Type': 'application/octet-stream',
+							'Content-Range': `bytes ${start}-${end - 1}/${size}`,
+							'X-Chunk-Index': String(i),
+							'X-Chunk-Total': String(totalChunks),
+							...(fileId && (!this.params.fileIdByServer || i > 0) && {
+								[typeof this.params.fileIdByServer === 'string' ? this.params.fileIdByServer : 'X-File-ID']: fileId
+							}),
+						});
 						body = u8;
 					}else{
 						const formData = new FormData();
-						formData.append("file", new Blob([chunk]));
+						formData.append("file", isBlob ? chunk as Blob : new Blob([chunk as ArrayBuffer]));
 						if (fileId && (!this.params.fileIdByServer || (this.params.fileIdByServer && i > 0))) {
 							formData.append(typeof this.params.fileIdByServer === 'string' ? this.params.fileIdByServer : "file_id", fileId);
 						}
@@ -328,12 +395,11 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 								formData.append(key, this.params.data[key]);
 							}
 						}
-						delete headers['Content-Type'];
+						// A FormData body is sent without Content-Type: see sendHeaders.
 						body = formData;
 					}
 					
-					delete headers['Accept'];
-					
+					// fail, error and abort are the caller's own callbacks: the chunk calls them itself.
 					const http = new Http(this.method, {
 						...this.params,
 						file: undefined,
@@ -351,13 +417,11 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 						progress: (progres) => {
 							const loaded = start + progres.loaded;
 							this.handleProgress({
-								percent: (loaded / data.byteLength * 100),
-								total: data.byteLength,
+								percent: size ? (loaded / size * 100) : 100,
+								total: size,
 								loaded
 							});
-						},
-						fail: reject,
-						error: reject
+						}
 					}, this);
 					
 					this.xhr = http.xhr;
@@ -380,12 +444,14 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 			try {
 				this.xhr.open(this.method, this.url, this.params.requestAsync ?? true);
 				
-				if (this.params.timeout) {
+				// A synchronous request cannot have a timeout: the browser would throw.
+				if (this.params.timeout && (this.params.requestAsync ?? true)) {
 					this.xhr.timeout = this.params.timeout;
 				}
 				
-				for(const header in this.headers) {
-					this.xhr.setRequestHeader(header, this.headers[header]);
+				const headers = this.sendHeaders();
+				for(const header in headers) {
+					this.xhr.setRequestHeader(header, headers[header]);
 				}
 				
 				if (this.xhr.upload) {
@@ -492,16 +558,35 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 	
 	private streamRequest() {
 		return new Promise((resolve, reject) => {
+			const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+			this.abortStream = () => controller?.abort();
 			fetch(this.url, {
 				method: this.method,
-				headers: this.headers,
+				headers: this.sendHeaders(),
 				body: this.requestParams.body,
+				signal: controller?.signal,
 			}).then((response) => {
+				this.streamStatus = response.status;
 				this.handleSuccess(response);
 				resolve(response);
 			}).catch((e) => {
-				this.handleFail(e);
-				reject(e)
+				if (this.aborted) {
+					reject({
+						type: 'abort',
+						message: 'request abort'
+					});
+					this.handleAbort({
+						message: 'request abort'
+					});
+					return;
+				}
+				const error = {
+					type: 'error',
+					message: 'request error',
+					error: e
+				};
+				reject(error);
+				this.handleError(error);
 			});
 		});
 	}
@@ -512,8 +597,12 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 			if (this.currentCache) return this;
 
 			// Такой же запрос уже выполняется: ждём его результат.
-			const pending = this.queue.push(this.queueName);
+			// Файл, сырое тело и поток в ключ очереди не входят: такие запросы не склеиваются.
+			const pending = this.params.file || this.params.body !== undefined || this.params.stream
+				? undefined
+				: this.queue.push(this.queueName);
 			if (pending) {
+				this.source = pending;
 				this._promise = pending.promise as Promise<DATA>;
 				return this;
 			}
@@ -538,7 +627,24 @@ class Http<D extends TResponseData = TResponseData, PATH = any, DATA = any> exte
 	}
 
 	public abort() {
-		this.xhr?.abort();
+		this.aborted = true;
+		if (this.cancelRetry) this.cancelRetry();
+		else if (this.abortStream) this.abortStream();
+		else this.xhr?.abort();
+	}
+
+	/**
+	 * HTTP status of the last response this request received: 0 before an answer, after a network error,
+	 * a timeout or an abort, and for a request answered from the cache or by an identical request in flight.
+	 */
+	public get status(): number {
+		if (this.source) return this.source.status;
+		return this.streamStatus ?? this.xhr?.status ?? 0;
+	}
+
+	/** The xhr that got the response: this request's own, or the one of the request it waited for. */
+	private get responseXhr(): XMLHttpRequest | undefined {
+		return this.source ? this.source.responseXhr : this.xhr;
 	}
 
 	public addListener<EVENT extends keyof TListenerEvents, DATA extends TListenerEvents[EVENT]>(event: EVENT, callback: (data: DATA) => void): EventListener {

@@ -196,7 +196,7 @@ describe('server responses', () => {
 		FakeXHR.last.respond(422, { message: 'invalid', errors: { email: ['required'], name: ['required'] } });
 
 		await expect(promise).rejects.toEqual({ message: 'invalid', errors: ['email', 'name'] });
-		expect(fail).toHaveBeenCalledWith({ message: 'invalid', errors: ['email', 'name'] });
+		expect(fail).toHaveBeenCalledWith({ message: 'invalid', errors: ['email', 'name'] }, FakeXHR.last);
 	});
 
 	test('a cached response is returned already revived, without running the rules again', async () => {

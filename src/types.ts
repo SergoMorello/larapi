@@ -84,10 +84,10 @@ export type TParams<
 	path: P;
 	data?: TInferRequest<D>;
 	/**
-	 * FileReader file object.
-	 * If present, the file will be sent in chunks.
+	 * A file to send in chunks. A Blob or File is read one chunk at a time;
+	 * an ArrayBuffer is already in memory as a whole.
 	*/
-	file?: ArrayBuffer;
+	file?: ArrayBuffer | Blob;
 	/**
 	 * When uploading a file, get the ID from the server.
 	 * You can pass `true` — then the variable will be named `file_id`,
@@ -118,7 +118,7 @@ export type TParams<
 	queueThrottling?: boolean;
 	success?: (data: TInferResponse<D>, xhr: XMLHttpRequest) => void;
 	error?: (error: E) => void;
-	fail?: (fail: F) => void;
+	fail?: (fail: F, xhr?: XMLHttpRequest) => void;
 	complete?: (complete: any) => void;
 	progress?: (progress: TRequestProgress) => void;
 	abort?: (error: E) => void;

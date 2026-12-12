@@ -25,11 +25,10 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 
 	constructor(config: TConfig) {
 		super();
-		this.headers = {
+		this.headers = Core.mergeHeaders({
 			'Accept': 'application/json',
 			'Content-Type': 'application/json',
-			...config.headers
-		};
+		}, config.headers);
 		this.setConfig(config);
 		this._user = {} as U;
 
@@ -59,8 +58,10 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 
 	public http<DATA extends S[PATH]['?'], PATH extends keyof S = keyof S>(method: TMethod, params: TParams<PATH, DATA>) {
 		const http = new Http<D, PATH, DATA>(method, params, this);
-		if (this.token) http.setHeader('Authorization', `Bearer ${this.token}`);
-		if (this.csrfToken) http.setHeader('X-CSRF-TOKEN', this.csrfToken);
+		// A header given to the request itself wins over the client's token.
+		const own = Object.keys(params.headers ?? {}).map(name => name.toLowerCase());
+		if (this.token && !own.includes('authorization')) http.setHeader('Authorization', `Bearer ${this.token}`);
+		if (this.csrfToken && !own.includes('x-csrf-token')) http.setHeader('X-CSRF-TOKEN', this.csrfToken);
 		return http;
 	}
 
@@ -118,10 +119,7 @@ class API<D extends TResponseData = TResponseData, U extends TUser = TUser, S ex
 	public setConfig(config: Partial<TConfig>): void {
 		super.setConfig(config);
 		if (config.headers) {
-			this.headers = {
-				...this.headers,
-				...config.headers
-			};
+			this.headers = Core.mergeHeaders(this.headers, config.headers);
 		}
 	}
 
@@ -237,4 +235,12 @@ export type {
 	EventListener,
 	TResponseData
 };
+export type {
+	TConfig,
+	TParams,
+	TRequestHeaders,
+	TRequestProgress
+} from "./types";
+/** A request: what get, post and the other methods return. */
+export type { Http };
 export default API;
